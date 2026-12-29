@@ -25,9 +25,7 @@ import (
 
 // 下载任务队列与执行参数。
 const (
-	// downloadQueueSize 是等待队列长度；超出的创建请求会短暂阻塞等待入队。
-	downloadQueueSize = 256
-	// downloadPoolSize 是单个文件的多连接数，服务端比 CLI 保守一些。
+	// downloadPoolSize 是同账号同 DC 的共享连接数，服务端比 CLI 保守一些。
 	downloadPoolSize = 4
 	// MaxWorkers 是并行文件数的上限，与 settings 校验、--max-concurrency 一致。
 	MaxWorkers = 8
@@ -56,12 +54,14 @@ const (
 // 任务状态持久化在 SQLite；进度只放在内存里，按固定间隔落库，
 // 避免每个分块都写一次数据库。
 type Manager struct {
-	rootDir string
-	workers int
+	// 串行化同一任务的启动和控制操作，等待传输退出时不持有 m.mu。
+	transitions [64]sync.Mutex
+	rootDir     string
+	workers     int
 
 	ctx          context.Context
 	cancel       context.CancelFunc
-	queue        chan uint
+	wake         chan struct{}
 	wg           sync.WaitGroup
 	onEvent      func(Event)
 	thumbnailURL func(mtproto.Session, mtproto.Thumb) string
@@ -69,8 +69,6 @@ type Manager struct {
 	mu     sync.Mutex
 	runs   map[uint]*downloadRun
 	closed bool
-	// limiter 限制同时执行的任务数；上限来自 settings.download_workers。
-	limiter *downloadLimiter
 	// speedHistory 是内存里的速度采样，供历史速度接口查询。
 	speedHistory *speedHistory
 	// speedStatsResetAt 是平均/峰值统计的起点（UnixNano）；0 表示从未清空。
@@ -108,50 +106,33 @@ func New(cfg Config) *Manager {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		rootDir:      cfg.RootDir,
-		workers:      workers,
-		ctx:          ctx,
-		cancel:       cancel,
-		queue:        make(chan uint, downloadQueueSize),
-		runs:         make(map[uint]*downloadRun),
-		limiter:      newDownloadLimiter(workers),
+		rootDir: cfg.RootDir,
+		workers: workers,
+		ctx:     ctx,
+		cancel:  cancel,
+		wake:    make(chan struct{}, 1),
+		runs:    make(map[uint]*downloadRun),
+
 		speedHistory: newSpeedHistory(speedHistoryCapacity),
 		onEvent:      cfg.OnEvent,
 		thumbnailURL: cfg.ThumbnailURL,
 	}
 }
 
-// Start 启动 worker，并把上次进程残留的 running 任务标记为 paused。
+// Start 启动调度器，并把上次进程残留的 running 任务标记为 paused。
 func (m *Manager) Start() error {
 	db, err := utils.OpenDatabase()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
 	if err := db.ResetRunningDownloads(); err != nil {
+		db.Close()
 		return err
 	}
-
-	for i := 0; i < MaxWorkers; i++ {
-		m.wg.Add(1)
-		go m.worker()
-	}
-
-	// 上次进程退出时还在排队的任务继续执行；running 的已在上一步转为 paused。
-	pending, err := db.ListDownloadTasks(database.DownloadStatusPending, 1000)
-	if err != nil {
-		return err
-	}
-
-	// 历史速度采样：跟随服务运行，Stop 时随 ctx 退出。
-	m.wg.Add(1)
+	// 调度器持有连接直至停止。启动即从持久化队首继续。
+	m.wg.Add(2)
+	go m.dispatch(db)
 	go m.sampleSpeedHistory()
-
-	go func() {
-		for _, task := range pending {
-			m.enqueue(task.ID)
-		}
-	}()
 	return nil
 }
 
@@ -217,23 +198,44 @@ func (m *Manager) publishProgress(id uint, offset, speed, size int64) {
 	m.publishEvent(Event{Type: EventTaskProgress, ID: id, Offset: offset, Speed: speed, Size: size})
 }
 
-func (m *Manager) worker() {
-	defer m.wg.Done()
-	for {
-		select {
-		case <-m.ctx.Done():
-			return
-		case id := <-m.queue:
-			m.execute(id)
-		}
+// wake 只通知队列有变化，不携带任务 ID。多次通知可以合并。
+func (m *Manager) notifyQueue() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
 	}
 }
 
-// enqueue 把任务放进等待队列；队列会阻塞，直到有空位或服务停止。
-func (m *Manager) enqueue(id uint) {
-	select {
-	case m.queue <- id:
-	case <-m.ctx.Done():
+// 只有调度器分配名额并按顺序发布 running，网络传输仍可并行。
+func (m *Manager) dispatch(db *database.DB) {
+	defer m.wg.Done()
+	defer db.Close()
+	for m.ctx.Err() == nil {
+		workers, threads := m.downloadLimits(db)
+		m.mu.Lock()
+		full := len(m.runs) >= workers
+		m.mu.Unlock()
+		var retry <-chan time.Time
+		if !full {
+			task, ok, err := db.NextDownload()
+			if err == nil && ok {
+				if err = m.startNext(db, task, threads); err == nil {
+					continue
+				}
+			}
+			if err != nil {
+				retry = time.After(time.Second)
+			}
+		} else {
+			// 满载时定期检查用户是否调高了并发数。
+			retry = time.After(time.Second)
+		}
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-m.wake:
+		case <-retry:
+		}
 	}
 }
 
@@ -538,8 +540,13 @@ func (m *Manager) enqueueMedia(
 	}
 	if created {
 		resp.Created = append(resp.Created, task.ID)
-		m.publishTaskUpdate(task.ID)
-		m.enqueue(task.ID)
+		// 调度器可能正在处理上一批任务。避免在 running 之后补发旧的 pending。
+		unlock := m.lockTransition(task.ID)
+		if row, err := db.GetDownloadTask(task.ID); err == nil && row.Status == database.DownloadStatusPending {
+			m.publishEvent(Event{Type: EventTaskUpdate, Task: m.snapshot(row)})
+		}
+		unlock()
+		m.notifyQueue()
 		return
 	}
 
@@ -555,16 +562,27 @@ func (m *Manager) enqueueMedia(
 	// 覆盖模式：已有任务处于可重跑状态时重置后重新入队，
 	// 否则（下载中/排队中）只复用，避免打断正在执行的任务。
 	if overwrite {
+		unlock := m.lockTransition(task.ID)
+		defer unlock()
+		current, err := db.GetDownloadTask(task.ID)
+		if err != nil {
+			resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
+			return
+		}
+		*task = current
 		switch {
 		case task.Status == database.DownloadStatusPending:
 			// 已经排队但还没开始：只更新开关，不能再 enqueue 一次。
-			if err := db.UpdateDownloadTask(task.ID, map[string]any{"overwrite": true}); err != nil {
+			if err := db.UpdateDownloadTask(task.ID, map[string]any{"overwrite": true, "save_path": "", "offset": 0}); err != nil {
 				resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
 				return
 			}
 		case canRestartTask(task.Status):
-			if err := db.UpdateDownloadTask(task.ID, map[string]any{
-				"status":    database.DownloadStatusPending,
+			if err := m.waitIdle(task.ID); err != nil {
+				resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
+				return
+			}
+			if err := db.RequeueDownload(task.ID, map[string]any{
 				"offset":    0,
 				"speed":     0,
 				"error":     "",
@@ -576,7 +594,7 @@ func (m *Manager) enqueueMedia(
 			}
 			resp.Restarted = append(resp.Restarted, task.ID)
 			m.publishTaskUpdate(task.ID)
-			m.enqueue(task.ID)
+			m.notifyQueue()
 			return
 		}
 	}
@@ -810,7 +828,12 @@ func (m *Manager) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	}
 	defer db.Close()
 
-	tasks, err := db.ListDownloadTasks(query.Status, query.Limit)
+	var tasks []database.DownloadTask
+	if query.Queue && query.Status == "" {
+		tasks, err = db.ListQueue(query.Limit)
+	} else {
+		tasks, err = db.ListDownloadTasks(query.Status, query.Limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -865,6 +888,27 @@ func (m *Manager) Get(ctx context.Context, id uint) (Task, error) {
 	return m.snapshot(task), nil
 }
 
+func (m *Manager) lockTransition(id uint) func() {
+	lock := &m.transitions[id%uint(len(m.transitions))]
+	lock.Lock()
+	return sync.OnceFunc(lock.Unlock)
+}
+
+func (m *Manager) waitIdle(id uint) error {
+	m.mu.Lock()
+	run := m.runs[id]
+	m.mu.Unlock()
+	if run == nil {
+		return nil
+	}
+	select {
+	case <-run.done:
+		return nil
+	case <-time.After(3 * time.Second):
+		return fmt.Errorf("%w：任务正在停止，请稍后重试", ErrConflict)
+	}
+}
+
 // control 执行 pause / resume / retry。
 func (m *Manager) Control(ctx context.Context, id uint, action string) (Task, error) {
 	switch action {
@@ -881,6 +925,8 @@ func (m *Manager) Control(ctx context.Context, id uint, action string) (Task, er
 
 // pause 取消运行中的任务；等待中的任务直接标记为暂停。
 func (m *Manager) pause(id uint) (Task, error) {
+	unlock := m.lockTransition(id)
+	defer unlock()
 	db, err := utils.OpenDatabase()
 	if err != nil {
 		return Task{}, fmt.Errorf("打开数据库: %w", err)
@@ -905,12 +951,10 @@ func (m *Manager) pause(id uint) (Task, error) {
 		run.markPaused()
 		run.cancel()
 		// 等 worker 落库状态，避免刚暂停的响应仍显示 running。
-		select {
-		case <-run.done:
-		case <-time.After(3 * time.Second):
+		if err := m.waitIdle(id); err != nil {
+			return Task{}, err
 		}
 	}
-
 	if err := db.SetDownloadPaused(id, ""); err != nil {
 		return Task{}, err
 	}
@@ -920,6 +964,8 @@ func (m *Manager) pause(id uint) (Task, error) {
 
 // resume 把暂停（或失败重试）的任务重新入队。
 func (m *Manager) resume(id uint, retry bool) (Task, error) {
+	unlock := m.lockTransition(id)
+	defer unlock()
 	db, err := utils.OpenDatabase()
 	if err != nil {
 		return Task{}, fmt.Errorf("打开数据库: %w", err)
@@ -941,20 +987,25 @@ func (m *Manager) resume(id uint, retry bool) (Task, error) {
 		return Task{}, fmt.Errorf("%w：只有暂停的任务可以恢复", ErrConflict)
 	}
 
-	if err := db.UpdateDownloadTask(id, map[string]any{
-		"status": database.DownloadStatusPending,
-		"error":  "",
-		"speed":  0,
+	if err := m.waitIdle(id); err != nil {
+		return Task{}, err
+	}
+	if err := db.RequeueDownload(id, map[string]any{
+		"error": "",
+		"speed": 0,
 	}); err != nil {
 		return Task{}, err
 	}
 	m.publishTaskUpdate(id)
-	m.enqueue(id)
+	unlock()
+	m.notifyQueue()
 	return m.Get(context.Background(), id)
 }
 
 // remove 删除任务记录，可选删除已下载文件与 .part 临时文件。
 func (m *Manager) Remove(id uint, deleteFile bool) error {
+	unlock := m.lockTransition(id)
+	defer unlock()
 	db, err := utils.OpenDatabase()
 	if err != nil {
 		return fmt.Errorf("打开数据库: %w", err)
@@ -973,15 +1024,12 @@ func (m *Manager) Remove(id uint, deleteFile bool) error {
 	run := m.runs[id]
 	m.mu.Unlock()
 	if run != nil {
-		run.markDeleted()
 		run.cancel()
-		// 等 worker 退出再删文件，否则 Windows 上文件句柄仍被占用。
-		select {
-		case <-run.done:
-		case <-time.After(3 * time.Second):
+		// 超时保留记录，让 worker 正常落为 paused，避免仍在写入时删文件。
+		if err := m.waitIdle(id); err != nil {
+			return err
 		}
 	}
-
 	// worker 退出后重新读一次，拿到它写入的最新 save_path。
 	if latest, err := db.GetDownloadTask(id); err == nil {
 		task.SavePath = latest.SavePath
@@ -997,7 +1045,10 @@ func (m *Manager) Remove(id uint, deleteFile bool) error {
 
 	// .part 永远清理；最终文件只在 delete_file=true 时删除。
 	if task.SavePath != "" {
-		_ = os.Remove(task.SavePath + ".part")
+		part := downloadsvc.TaskPartPath(task.SavePath, id)
+		_ = os.Remove(part)
+		_ = os.Remove(part + ".resume")
+		_ = os.Remove(part + ".resume.tmp")
 		if deleteFile {
 			_ = os.Remove(task.SavePath)
 		}
@@ -1024,14 +1075,8 @@ func (m *Manager) snapshot(task database.DownloadTask) Task {
 }
 
 // downloadLimits 读取并行文件数与单文件线程数；读取失败时退回启动参数与默认值。
-func (m *Manager) downloadLimits() (workers, threads int) {
+func (m *Manager) downloadLimits(db *database.DB) (workers, threads int) {
 	workers, threads = m.workers, DefaultThreads
-	db, err := utils.OpenDatabase()
-	if err != nil {
-		return
-	}
-	defer db.Close()
-
 	store := config.NewStore(db)
 	if value, err := store.Int(config.KeyDownloadWorkers); err == nil {
 		workers = clampWorkers(value)
@@ -1042,26 +1087,15 @@ func (m *Manager) downloadLimits() (workers, threads int) {
 	return
 }
 
-// execute 执行一条任务：重新解析消息拿最新的文件引用，然后下载。
-func (m *Manager) execute(id uint) {
-	// 并行文件数来自 settings，每次执行前刷新一次；排队中的任务等这里放行。
-	workers, threads := m.downloadLimits()
-	m.limiter.setLimit(workers)
-	if !m.limiter.acquire(m.ctx) {
-		return
+// startNext 持锁复核队首，避免读取后发生暂停、删除或重新入队。
+func (m *Manager) startNext(db *database.DB, head database.DownloadTask, threads int) error {
+	id := head.ID
+	unlock := m.lockTransition(id)
+	defer unlock()
+	task, ok, err := db.NextDownload()
+	if err != nil || !ok || task.ID != id || task.QueueOrder != head.QueueOrder {
+		return err
 	}
-	defer m.limiter.release()
-
-	db, err := utils.OpenDatabase()
-	if err != nil {
-		return
-	}
-	task, err := db.GetDownloadTask(id)
-	db.Close()
-	if err != nil || task.Status != database.DownloadStatusPending {
-		return
-	}
-
 	runCtx, cancel := context.WithCancel(m.ctx)
 	now := time.Now()
 	run := &downloadRun{
@@ -1073,36 +1107,45 @@ func (m *Manager) execute(id uint) {
 	}
 
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || m.runs[id] != nil {
 		m.mu.Unlock()
 		cancel()
-		return
-	}
-	if _, busy := m.runs[id]; busy {
-		m.mu.Unlock()
-		cancel()
-		return
+		return ErrConflict
 	}
 	m.runs[id] = run
 	m.mu.Unlock()
-
-	defer func() {
-		cancel()
-		m.mu.Lock()
-		delete(m.runs, id)
-		m.mu.Unlock()
-		close(run.done)
-	}()
-
-	if err := m.updateTask(id, map[string]any{
-		"status": database.DownloadStatusRunning,
-		"speed":  0,
-		"error":  "",
+	if err := db.UpdateDownloadTask(id, map[string]any{
+		"status":     database.DownloadStatusRunning,
+		"speed":      0,
+		"error":      "",
+		"updated_at": now,
 	}); err != nil {
-		return
+		m.finishRun(id, run)
+		return err
 	}
-	m.publishTaskUpdate(id)
+	task.UpdatedAt = now
+	task.Status = database.DownloadStatusRunning
+	task.Speed = 0
+	task.Error = ""
+	m.publishEvent(Event{Type: EventTaskUpdate, Task: m.snapshot(task)})
+	m.wg.Add(1)
+	go m.execute(runCtx, run, task, threads)
+	return nil
+}
 
+func (m *Manager) finishRun(id uint, run *downloadRun) {
+	run.cancel()
+	m.mu.Lock()
+	delete(m.runs, id)
+	m.mu.Unlock()
+	close(run.done)
+	m.notifyQueue()
+}
+
+func (m *Manager) execute(runCtx context.Context, run *downloadRun, task database.DownloadTask, threads int) {
+	defer m.wg.Done()
+	id := task.ID
+	defer m.finishRun(id, run)
 	fail := func(message string) {
 		if run.isDeleted() {
 			return
@@ -1142,7 +1185,7 @@ func (m *Manager) execute(id uint) {
 		fail(result.Err.Error())
 		return
 	}
-	media := result.Media
+	media := pickTaskMedia(*result, task.MessageID)
 	if media == nil {
 		fail("该消息没有可下载的媒体")
 		return
@@ -1159,7 +1202,7 @@ func (m *Manager) execute(id uint) {
 		Concurrency: 1,
 		Threads:     threads,
 		PoolSize:    downloadPoolSize,
-		Force:       task.Overwrite,
+		Force:       task.Overwrite && task.SavePath == "",
 		Overwrite:   task.Overwrite,
 		Hooks: runner.Hooks{
 			OnStart: func(_ mtproto.MediaJob, plan downloadsvc.Plan) {
@@ -1184,6 +1227,8 @@ func (m *Manager) execute(id uint) {
 		},
 	}
 	results, err := runner.Download(runCtx, []mtproto.MediaJob{{
+		TaskID:    id,
+		Started:   task.SavePath != "",
 		ChatTitle: task.ChatTitle,
 		FileName:  task.FileName,
 		Size:      task.FileSize,

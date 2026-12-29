@@ -110,6 +110,7 @@ type CreateResult struct {
 
 // ListQuery 是列表筛选条件；Status 为空表示全部。
 type ListQuery struct {
+	Queue  bool
 	Status string
 	Limit  int
 }

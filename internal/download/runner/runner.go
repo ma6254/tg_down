@@ -71,8 +71,7 @@ type Runner struct {
 
 // Download 下载给定的全部文件，返回每个文件的结果。
 //
-// 单个文件失败只写进对应结果的 Err，不影响其它文件；
-// 返回的 error 只表示整批判失败（连接失败、上下文取消）。
+// 单个文件重试耗尽时取消本批次并返回错误。
 func (r Runner) Download(ctx context.Context, jobs []mtproto.MediaJob) ([]mtproto.DownloadResult, error) {
 	if len(jobs) == 0 {
 		return nil, nil

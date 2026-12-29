@@ -3,6 +3,9 @@ package manager
 import (
 	"context"
 	"testing"
+	"time"
+
+	"github.com/ma6254/tg_down/internal/database"
 
 	"github.com/ma6254/tg_down/internal/tgclient/mtproto"
 	"github.com/ma6254/tg_down/internal/utils"
@@ -48,5 +51,54 @@ func TestEnqueueMediaAllowOverLimit(t *testing.T) {
 	}
 	if task.FileSize != media.Size {
 		t.Errorf("file_size = %d，期望 %d", task.FileSize, media.Size)
+	}
+}
+
+// 模拟 worker 收到取消信号后仍在落盘，恢复必须等旧 worker 完全退出。
+func TestPauseAndImmediateResume(t *testing.T) {
+	t.Setenv("TG_DOWN_HOME", t.TempDir())
+	db, err := utils.OpenDatabase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task := database.DownloadTask{Link: "https://t.me/a/42", Status: database.DownloadStatusRunning, Overwrite: true, SavePath: "video.mp4"}
+	if created, err := db.CreateDownloadTask(&task); err != nil || !created {
+		t.Fatalf("create: %v", err)
+	}
+	m := New(Config{Workers: 1})
+	defer m.Stop(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := &downloadRun{cancel: cancel, done: make(chan struct{})}
+	m.runs[task.ID] = run
+	paused, resumed := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := m.pause(task.ID); paused <- err }()
+	select {
+	case <-ctx.Done():
+	case err := <-paused:
+		t.Fatalf("pause returned before cancellation: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel timeout")
+	}
+	go func() { _, err := m.resume(task.ID, false); resumed <- err }()
+	select {
+	case err := <-resumed:
+		t.Fatalf("premature resume: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	m.mu.Lock()
+	delete(m.runs, task.ID)
+	m.mu.Unlock()
+	close(run.done)
+	if err := <-paused; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-resumed; err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetDownloadTask(task.ID)
+	if err != nil || got.Status != database.DownloadStatusPending || got.SavePath != task.SavePath || !got.Overwrite || got.QueueOrder <= task.QueueOrder {
+		t.Fatalf("resume: %+v %v", got, err)
 	}
 }

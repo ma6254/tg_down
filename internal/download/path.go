@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // PartSize 是断点续传的对齐粒度，与 Telegram 单次 upload.getFile 上限一致（1 MiB）。
@@ -29,8 +30,42 @@ type Plan struct {
 //   - 已存在同名且大小一致的文件视为完成（force 或 overwrite 时忽略）；
 //   - 同名但大小不同时追加 " (1)" 等后缀，避免覆盖；
 //   - overwrite 时保留原文件名，完成后直接覆盖已有文件；
-//   - force 时从零开始（忽略已有 .part），否则按对齐后的体积续传。
+//   - force 时从零开始（忽略已有 .part），续传位置由传输层根据检查点设置。
 func NewPlan(root, chatTitle, fileName string, size int64, flat, force, overwrite bool) (Plan, error) {
+	return newPlan(root, chatTitle, fileName, size, flat, force, overwrite, nil)
+}
+
+var destinations = struct {
+	sync.Mutex
+	active map[string]bool
+}{active: make(map[string]bool)}
+
+func pathKey(path string) string {
+	abs, err := filepath.Abs(path)
+	if err == nil {
+		path = abs
+	}
+	return strings.ToLower(filepath.Clean(path))
+}
+
+// ReservePlan 在整个传输期间占用目标路径。不同 Runner 也共享同一份登记表。
+func ReservePlan(root, chatTitle, fileName string, size int64, flat, force, overwrite bool) (Plan, func(), error) {
+	destinations.Lock()
+	defer destinations.Unlock()
+	plan, err := newPlan(root, chatTitle, fileName, size, flat, force, overwrite, destinations.active)
+	if err != nil || plan.Skip {
+		return plan, func() {}, err
+	}
+	key := pathKey(plan.FinalPath)
+	destinations.active[key] = true
+	return plan, func() {
+		destinations.Lock()
+		delete(destinations.active, key)
+		destinations.Unlock()
+	}, nil
+}
+
+func newPlan(root, chatTitle, fileName string, size int64, flat, force, overwrite bool, active map[string]bool) (Plan, error) {
 	root = strings.TrimSpace(root)
 	if root == "" {
 		root = "downloads"
@@ -53,33 +88,37 @@ func NewPlan(root, chatTitle, fileName string, size int64, flat, force, overwrit
 	}
 
 	final := filepath.Join(dir, name)
-	if !force && !overwrite {
-		if info, err := os.Stat(final); err == nil && !info.IsDir() && size > 0 && info.Size() == size {
-			return Plan{FinalPath: final, Skip: true}, nil
+	ext := filepath.Ext(final)
+	stem := strings.TrimSuffix(final, ext)
+	for i := 0; i < 1000; i++ {
+		candidate := final
+		if i > 0 {
+			candidate = fmt.Sprintf("%s (%d)%s", stem, i, ext)
 		}
+		if active[pathKey(candidate)] {
+			if overwrite {
+				return Plan{}, fmt.Errorf("目标正在下载: %s", candidate)
+			}
+			continue
+		}
+		info, err := os.Stat(candidate)
+		if err != nil && !os.IsNotExist(err) {
+			return Plan{}, err
+		}
+		if err == nil && !overwrite {
+			if i == 0 && !force && !info.IsDir() && size > 0 && info.Size() == size {
+				return Plan{FinalPath: candidate, Skip: true}, nil
+			}
+			continue
+		}
+		return Plan{FinalPath: candidate, PartPath: candidate + ".part"}, nil
 	}
-	// 覆盖模式保留目标文件名，交给 rename 替换；否则避开同名文件。
-	if _, err := os.Stat(final); err == nil && !overwrite {
-		final = availablePath(final)
-	}
+	return Plan{}, fmt.Errorf("没有可用的目标路径: %s", final)
+}
 
-	plan := Plan{FinalPath: final, PartPath: final + ".part"}
-	if force {
-		return plan, nil
-	}
-
-	if info, err := os.Stat(plan.PartPath); err == nil && !info.IsDir() {
-		offset := info.Size()
-		if size > 0 && offset > size {
-			offset = size
-		}
-		offset -= offset % PartSize
-		if offset < 0 {
-			offset = 0
-		}
-		plan.Offset = offset
-	}
-	return plan, nil
+// TaskPartPath 与最终文件的序号无关，暂停恢复时仍可定位到同一份数据。
+func TaskPartPath(final string, id uint) string {
+	return filepath.Join(filepath.Dir(final), ".tg-down", fmt.Sprintf("task-%d.part", id))
 }
 
 // SafeName 清洗文件名：替换 Windows 非法字符与控制字符、去掉首尾空格和点，
@@ -131,21 +170,4 @@ func isReservedName(name string) bool {
 		}
 	}
 	return false
-}
-
-// availablePath 在同目录下找一个不存在的名字：`name (1).ext`、`name (2).ext`…
-func availablePath(path string) string {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return path
-	}
-
-	ext := filepath.Ext(path)
-	stem := strings.TrimSuffix(path, ext)
-	for i := 1; i < 1000; i++ {
-		candidate := fmt.Sprintf("%s (%d)%s", stem, i, ext)
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
-		}
-	}
-	return path
 }

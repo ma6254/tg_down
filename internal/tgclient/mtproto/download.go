@@ -2,9 +2,13 @@ package mtproto
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -12,6 +16,7 @@ import (
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	downloadsvc "github.com/ma6254/tg_down/internal/download"
 )
@@ -21,11 +26,14 @@ import (
 const downloadPartSize = 1024 * 1024
 
 // maxDownloadAttempts 是单个文件的最大尝试次数（首次 + 3 次重试）。
-// 代理偶尔会重置长连接，重建连接池后从 .part 继续即可。
+// 代理偶尔会重置长连接，从 .part 继续即可。
 const maxDownloadAttempts = 4
 
 // MediaJob 是一个待下载的媒体文件。
 type MediaJob struct {
+	// 已开始的任务恢复时，同名同大小的文件可能是另一任务刚刚完成的。
+	Started   bool
+	TaskID    uint
 	ChatTitle string
 	FileName  string
 	Size      int64
@@ -50,7 +58,7 @@ type DownloadOptions struct {
 	OnStart func(job MediaJob, plan downloadsvc.Plan)
 	// OnProgress 在每块数据写完后调用；callback 可能并发触发。
 	OnProgress func(job MediaJob, done, total int64)
-	// OnRetry 在单文件传输失败、即将重建连接重试时调用。
+	// OnRetry 在单文件传输失败、即将重试时调用。
 	OnRetry func(job MediaJob, attempt int, err error)
 	// OnDone 在每个文件结束时调用（成功、跳过或失败都算），
 	// 进度条实现据此完成或中止对应的条。
@@ -71,45 +79,14 @@ type DownloadResult struct {
 
 // DownloadMedia 用多连接池并发下载多个媒体文件，支持 .part 断点续传。
 //
-// 单文件失败只写进对应结果的 Err，不影响其它文件。
+// 单文件重试耗尽时取消本批次。
 func (s Session) DownloadMedia(ctx context.Context, jobs []MediaJob, opts DownloadOptions) ([]DownloadResult, error) {
 	opts = normalizeDownloadOptions(opts)
 
-	optsLogin := s.options()
-	if optsLogin.APIID <= 0 || optsLogin.APIHash == "" {
-		return nil, errors.New("缺少 api 凭据")
-	}
-	if optsLogin.SessionPath == "" {
-		return nil, errors.New("缺少 session 路径")
-	}
-	if _, err := os.Stat(optsLogin.SessionPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("未找到 session 文件 %s，请先执行 account login", optsLogin.SessionPath)
-		}
-		return nil, fmt.Errorf("读取 session 文件: %w", err)
-	}
-
-	client, err := newClient(optsLogin)
-	if err != nil {
-		return nil, err
-	}
-
 	results := make([]DownloadResult, len(jobs))
-	var planMu sync.Mutex
-
-	err = client.Run(ctx, func(ctx context.Context) error {
-		status, err := client.Auth().Status(ctx)
-		if err != nil {
-			return friendlyError(fmt.Errorf("查询登录状态: %w", err))
-		}
-		if !status.Authorized {
-			return errors.New("session 已失效，请重新执行 account login")
-		}
-
-		// 每个文件所在的 DC 建一个多连接池；不同文件可复用同一 DC 的连接。
-		pools := newDownloadPools(client, int64(opts.PoolSize))
-		defer pools.close()
-
+	err := s.runWithClient(ctx, func(ctx context.Context, client *telegram.Client, _ *tg.User) error {
+		pools, release := sharePools(client, int64(opts.PoolSize))
+		defer release()
 		// 任一文件在重试后仍失败时停止整个队列，避免跳过它继续下后面的文件。
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -133,7 +110,7 @@ func (s Session) DownloadMedia(ctx context.Context, jobs []MediaJob, opts Downlo
 					if runCtx.Err() != nil {
 						return
 					}
-					result := downloadOne(runCtx, pools, jobs[index], opts, &planMu)
+					result := downloadOne(runCtx, pools, jobs[index], opts)
 					results[index] = result
 					if result.Err != nil && !errors.Is(result.Err, context.Canceled) {
 						stopOnce.Do(func() {
@@ -149,7 +126,7 @@ func (s Session) DownloadMedia(ctx context.Context, jobs []MediaJob, opts Downlo
 		if stopErr != nil {
 			return stopErr
 		}
-		return nil
+		return ctx.Err()
 	})
 	if err != nil {
 		return nil, err
@@ -162,6 +139,7 @@ func (s Session) DownloadMedia(ctx context.Context, jobs []MediaJob, opts Downlo
 // 单条 TCP 连接在高延迟代理下会被窗口/丢包限制，tdl 等工具默认用 8 条
 // 连接（--pool）才跑满线路；这里用 gotd 的 Pool/DC 实现同样效果。
 type downloadPools struct {
+	users  int // guarded by shared.Mutex
 	client *telegram.Client
 	size   int64
 
@@ -213,18 +191,67 @@ func (p *downloadPools) close() {
 	}
 }
 
-// reset 关闭并丢弃某个 DC 的连接池，下次请求会重新建连。
-// 代理重置 TCP 连接后，旧池里的连接可能已全部失效，重试前必须换新池。
-func (p *downloadPools) reset(dc int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if dc <= 0 {
-		dc = p.client.Config().ThisDC
+// 同一登录连接和池容量下的并发批次共享 DC 池，最后一个批次退出时关闭。
+type poolGroup struct {
+	client *telegram.Client
+	size   int64
+}
+
+var shared = struct {
+	sync.Mutex
+	groups map[poolGroup]*downloadPools
+}{groups: make(map[poolGroup]*downloadPools)}
+
+func sharePools(c *telegram.Client, size int64) (*downloadPools, func()) {
+	key := poolGroup{c, size}
+	shared.Lock()
+	p := shared.groups[key]
+	if p == nil {
+		p = newDownloadPools(c, size)
+		shared.groups[key] = p
 	}
-	if inv, ok := p.pools[dc]; ok {
-		_ = inv.Close()
-		delete(p.pools, dc)
+	p.users++
+	shared.Unlock()
+	return p, func() {
+		shared.Lock()
+		p.users--
+		last := p.users == 0
+		if last {
+			delete(shared.groups, key)
+		}
+		shared.Unlock()
+		if last {
+			p.close()
+		}
 	}
+}
+
+// 在各文件的分块并发限制之外，限制整个进程同时执行的下载 RPC。
+var rpcSlots = make(chan struct{}, 16)
+
+func (r retryInvoker) invokeOnce(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+	select {
+	case rpcSlots <- struct{}{}:
+		defer func() { <-rpcSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	inv, err := r.pools.invoker(ctx, r.dc)
+	if err != nil {
+		return err
+	}
+	return inv.Invoke(ctx, input, output)
+}
+
+func retryable(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if rpc, ok := tgerr.As(err); ok {
+		return rpc.Code >= 500 && rpc.Code < 600
+	}
+	var network net.Error
+	return errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed)
 }
 
 // retryInvoker 在每个 upload.getFile RPC 上做透明重试：
@@ -239,14 +266,10 @@ type retryInvoker struct {
 func (r retryInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
 	var lastErr error
 	for attempt := 1; attempt <= r.attempts; attempt++ {
-		invoker, err := r.pools.invoker(ctx, r.dc)
-		if err == nil {
-			err = invoker.Invoke(ctx, input, output)
-			if err == nil {
-				return nil
-			}
+		err := r.invokeOnce(ctx, input, output)
+		if err == nil || !retryable(err) {
+			return err
 		}
-
 		lastErr = err
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -255,7 +278,7 @@ func (r retryInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.
 			break
 		}
 		// 不在这里关闭整个连接池，避免影响其它并发分块；
-		// 连接池内部会剔除失效连接，文件级失败时再整体重建。
+		// 连接池内部会剔除失效连接，避免中断其他任务。
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -267,9 +290,8 @@ func (r retryInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.
 
 // downloadOne 完成单个文件：规划路径、续传偏移、传输与重命名。
 //
-// 代理偶尔会重置 TCP 连接（wsasend: connection aborted）。此时关闭并重建
-// 该 DC 的连接池，从 .part 续传重试，而不是直接跳过文件。
-func downloadOne(ctx context.Context, pools *downloadPools, job MediaJob, opts DownloadOptions, planMu *sync.Mutex) (result DownloadResult) {
+// 代理偶尔会重置 TCP 连接（wsasend: connection aborted）。此时从 .part 续传重试，而不是直接跳过文件。
+func downloadOne(ctx context.Context, pools *downloadPools, job MediaJob, opts DownloadOptions) (result DownloadResult) {
 	result = DownloadResult{ChatTitle: job.ChatTitle, FileName: job.FileName}
 	defer func() {
 		if opts.OnDone != nil {
@@ -293,41 +315,44 @@ func downloadOne(ctx context.Context, pools *downloadPools, job MediaJob, opts D
 		return result
 	}
 
-	resumedFrom := int64(0)
-	for attempt := 1; attempt <= maxDownloadAttempts; attempt++ {
-		// --force 只在首次尝试时从零开始；重试必须沿用 .part 续传。
-		force := opts.Force && attempt == 1
-
-		// 同一目录下可能并发规划同名文件，串行化避免选中同一个目标。
-		planMu.Lock()
-		plan, err := downloadsvc.NewPlan(opts.RootDir, job.ChatTitle, job.FileName, size, opts.Flat, force, opts.Overwrite)
-		planMu.Unlock()
-		if err != nil {
+	plan, release, err := downloadsvc.ReservePlan(opts.RootDir, job.ChatTitle, job.FileName, size, opts.Flat, opts.Force || job.Started, opts.Overwrite)
+	if err != nil {
+		result.Err = err
+		return result
+	}
+	defer release()
+	if plan.Skip {
+		result.Skipped = true
+		result.Path = plan.FinalPath
+		return result
+	}
+	identity := fmt.Sprintf("v1:%s:%d:%s:%d", job.Media.Kind, job.Media.FileID, job.Media.PhotoSizeType, size)
+	if job.TaskID != 0 {
+		plan.PartPath = downloadsvc.TaskPartPath(plan.FinalPath, job.TaskID)
+	} else {
+		key := sha256.Sum256([]byte(plan.FinalPath + identity))
+		plan.PartPath = filepath.Join(filepath.Dir(plan.FinalPath), ".tg-down", fmt.Sprintf("%x.part", key[:16]))
+	}
+	if opts.Force {
+		if err := os.Remove(plan.PartPath + ".resume"); err != nil && !os.IsNotExist(err) {
 			result.Err = err
 			return result
 		}
-		if plan.Skip {
-			result.Skipped = true
-			result.Path = plan.FinalPath
+	}
+	for attempt := 1; attempt <= maxDownloadAttempts; attempt++ {
+		if ctx.Err() != nil {
+			result.Err = ctx.Err()
 			return result
 		}
+		if !opts.Force || attempt > 1 {
+			plan.Offset = resumeOffset(plan.PartPath, identity, size)
+		}
 		if attempt == 1 {
-			resumedFrom = plan.Offset
+			result.Resumed = plan.Offset > 0
 			if opts.OnStart != nil {
 				opts.OnStart(job, plan)
 			}
 		}
-
-		if plan.Offset > 0 {
-			// 丢掉失败尝试留下的未对齐尾巴，避免续传后文件体积虚高。
-			if err := os.Truncate(plan.PartPath, plan.Offset); err != nil && !errors.Is(err, os.ErrNotExist) {
-				result.Err = fmt.Errorf("准备续传文件: %w", err)
-				return result
-			}
-		} else if force {
-			_ = os.Remove(plan.PartPath)
-		}
-
 		invoker := retryInvoker{
 			pools:    pools,
 			dc:       job.Media.DCID,
@@ -339,34 +364,33 @@ func downloadOne(ctx context.Context, pools *downloadPools, job MediaJob, opts D
 			Download(tg.NewClient(invoker), location).
 			WithSize(size).
 			WithThreads(opts.Threads)
-		if plan.Offset > 0 {
-			builder = builder.WithOffset(plan.Offset)
-		}
 		if opts.OnProgress != nil {
 			builder = builder.WithProgress(func(done, total int64) {
 				opts.OnProgress(job, done, total)
 			})
 		}
 
-		_, transferErr := builder.ToPath(ctx, plan.PartPath)
+		transferErr := transfer(ctx, builder, plan.PartPath, identity, size, plan.Offset)
 		if transferErr == nil {
 			if renameErr := os.Rename(plan.PartPath, plan.FinalPath); renameErr != nil {
 				transferErr = fmt.Errorf("重命名到最终文件: %w", renameErr)
 			} else {
 				result.Path = plan.FinalPath
-				result.Resumed = resumedFrom > 0
+				_ = os.Remove(plan.PartPath + ".resume")
 				result.Bytes = size
 				return result
 			}
 		}
 
+		// 并发写入的总字节数可能大于可恢复的连续前缀。
+		if opts.OnProgress != nil {
+			opts.OnProgress(job, resumeOffset(plan.PartPath, identity, size), size)
+		}
 		if ctx.Err() != nil {
 			result.Err = ctx.Err()
 			return result
 		}
-		if attempt < maxDownloadAttempts {
-			// 旧连接池可能已整体失效，丢弃后下一次尝试重新建连。
-			pools.reset(job.Media.DCID)
+		if attempt < maxDownloadAttempts && retryable(transferErr) {
 			if opts.OnRetry != nil {
 				opts.OnRetry(job, attempt, transferErr)
 			}
@@ -379,13 +403,12 @@ func downloadOne(ctx context.Context, pools *downloadPools, job MediaJob, opts D
 
 		result.Err = fmt.Errorf("下载 %s（已尝试 %d 次）: %w",
 			job.FileName, attempt, friendlyError(transferErr))
-		pools.reset(job.Media.DCID)
 		return result
 	}
 	return result
 }
 
-// waitRetry 在重建连接前短暂等待，给本地代理释放旧连接的时间。
+// waitRetry 在重试前短暂等待，给本地代理释放旧连接的时间。
 func waitRetry(ctx context.Context) error {
 	select {
 	case <-ctx.Done():

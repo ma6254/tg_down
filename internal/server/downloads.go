@@ -41,16 +41,18 @@ type DownloadEvent struct {
 
 // DownloadTask 是一条下载任务的状态快照。
 type DownloadTask struct {
-	ID        uint   `json:"id"`
-	Link      string `json:"link"`
-	AccountID int64  `json:"account_id"`
-	ChatID    int64  `json:"chat_id"`
-	ChatTitle string `json:"chat_title,omitempty"`
-	MessageID int    `json:"message_id"`
-	FileName  string `json:"file_name"`
-	FileSize  int64  `json:"file_size"`
-	Kind      string `json:"kind,omitempty"`
-	MIME      string `json:"mime,omitempty"`
+	QueueOrder    int64  `json:"queue_order"`
+	UpdatedMicros int64  `json:"updated_micros"`
+	ID            uint   `json:"id"`
+	Link          string `json:"link"`
+	AccountID     int64  `json:"account_id"`
+	ChatID        int64  `json:"chat_id"`
+	ChatTitle     string `json:"chat_title,omitempty"`
+	MessageID     int    `json:"message_id"`
+	FileName      string `json:"file_name"`
+	FileSize      int64  `json:"file_size"`
+	Kind          string `json:"kind,omitempty"`
+	MIME          string `json:"mime,omitempty"`
 
 	Status   string `json:"status"` // pending | running | paused | done | failed
 	Offset   int64  `json:"offset"` // 已下载字节数
@@ -158,6 +160,7 @@ type DownloadCreateResponse struct {
 
 // DownloadListQuery 是列表接口的筛选条件。
 type DownloadListQuery struct {
+	Queue  bool
 	Status string
 	Limit  int
 }
@@ -239,7 +242,7 @@ func (s *Server) handleDownloadList(w http.ResponseWriter, r *http.Request) {
 		limit = value
 	}
 
-	tasks, err := s.cfg.ListDownloads(r.Context(), DownloadListQuery{Status: status, Limit: limit})
+	tasks, err := s.cfg.ListDownloads(r.Context(), DownloadListQuery{Status: status, Limit: limit, Queue: query.Get("queue") == "true"})
 	if err != nil {
 		writeDownloadError(w, err)
 		return

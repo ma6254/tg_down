@@ -25,18 +25,20 @@ var ErrDownloadNotFound = errors.New("下载任务不存在")
 //
 // Link 唯一：同一条消息重复入队时返回已有任务，不重复下载。
 type DownloadTask struct {
-	ID        uint   `gorm:"primaryKey"`
-	Link      string `gorm:"size:512;not null;uniqueIndex"`
-	AccountID int64
-	ChatID    int64
-	ChatTitle string `gorm:"size:255"`
-	MessageID int
-	FileName  string `gorm:"size:255"`
-	FileSize  int64
-	Kind      string `gorm:"size:16"`
-	MIME      string `gorm:"size:128"`
+	ID uint `gorm:"primaryKey"`
+	// 旧库补列后默认为 0，按 ID 升序排在新任务前。
+	QueueOrder int64  `gorm:"not null;default:0;index;index:idx_queue_head,priority:2"`
+	Link       string `gorm:"size:512;not null;uniqueIndex"`
+	AccountID  int64
+	ChatID     int64
+	ChatTitle  string `gorm:"size:255"`
+	MessageID  int
+	FileName   string `gorm:"size:255"`
+	FileSize   int64
+	Kind       string `gorm:"size:16"`
+	MIME       string `gorm:"size:128"`
 
-	Status   string `gorm:"size:16;index"`
+	Status   string `gorm:"size:16;index;index:idx_queue_head,priority:1"`
 	Offset   int64
 	Speed    int64
 	Error    string `gorm:"size:1024"`
@@ -87,14 +89,24 @@ func (d *DB) hasColumn(table, column string) bool {
 
 // CreateDownloadTask 插入任务；Link 已存在时返回已有任务且 created=false。
 func (d *DB) CreateDownloadTask(task *DownloadTask) (created bool, err error) {
-	result := d.Clauses(clause.OnConflict{DoNothing: true}).Create(task)
-	if result.Error != nil {
-		return false, result.Error
+	// INSERT 先取得 SQLite 写锁，分配序号与创建任务在同一事务提交。
+	err = d.Transaction(func(tx *gorm.DB) error {
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(task)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		created = true
+		if err := tx.Raw("SELECT COALESCE(MAX(queue_order),0)+1 FROM download_tasks").Scan(&task.QueueOrder).Error; err != nil {
+			return err
+		}
+		return tx.Model(task).UpdateColumn("queue_order", task.QueueOrder).Error
+	})
+	if err != nil {
+		return false, err
 	}
-	if result.RowsAffected == 1 {
+	if created {
 		return true, nil
 	}
-
 	// 冲突时把已有记录的 ID 回填给调用方，便于前端直接跳转。
 	var existing DownloadTask
 	if err := d.Where("link = ?", task.Link).First(&existing).Error; err != nil {
@@ -130,6 +142,39 @@ func (d *DB) ListDownloadTasks(status string, limit int) ([]DownloadTask, error)
 		return nil, err
 	}
 	return tasks, nil
+}
+
+// RequeueDownload 在一次写入中更新状态和排队位置，重试和恢复都去队尾。
+func (d *DB) RequeueDownload(id uint, fields map[string]any) error {
+	fields["status"] = DownloadStatusPending
+	fields["queue_order"] = gorm.Expr("(SELECT COALESCE(MAX(queue_order),0)+1 FROM download_tasks)")
+	return d.UpdateDownloadTask(id, fields)
+}
+
+// NextDownload 只读取队首，无需预取或限制重启时恢复的任务数。
+func (d *DB) NextDownload() (DownloadTask, bool, error) {
+	var task DownloadTask
+	r := d.Where("status = ?", DownloadStatusPending).Order("queue_order ASC, id ASC").Take(&task)
+	if errors.Is(r.Error, gorm.ErrRecordNotFound) {
+		return DownloadTask{}, false, nil
+	}
+	return task, r.Error == nil, r.Error
+}
+
+// ListQueue 包含全部活跃任务及最近 limit 条历史，单条查询避免状态变化导致重复或遗漏。
+func (d *DB) ListQueue(limit int) ([]DownloadTask, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	active := []string{DownloadStatusRunning, DownloadStatusPending}
+	history := d.Model(&DownloadTask{}).Select("id").Where("status NOT IN ?", active).Order("updated_at DESC, id DESC").Limit(limit)
+	var tasks []DownloadTask
+	err := d.Where("status IN ? OR id IN (?)", active, history).
+		Order("CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END").
+		Order("CASE WHEN status IN ('running','pending') THEN queue_order END ASC").
+		Order("CASE WHEN status IN ('running','pending') THEN id END ASC").
+		Order("updated_at DESC, id DESC").Find(&tasks).Error
+	return tasks, err
 }
 
 // UpdateDownloadTask 按 ID 更新指定字段；任务不存在时返回 ErrDownloadNotFound。

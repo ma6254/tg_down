@@ -484,10 +484,14 @@ body: {
 
 #### 1.5.2 列表与详情
 
+队列页使用 `GET /api/v1/downloads?queue=true&limit=200`，返回全部下载中和等待中的任务，以及最近更新的 200 条其他记录。下载中排在等待中之前，两组内部均按 `queue_order`、`id` 升序。恢复、重试和重新下载均排到队尾。未指定 `queue=true` 或指定了 `status` 时，沿用按 ID 倒序和总条数限制的查询。
+
 ```
 GET /api/v1/downloads?status=running&limit=100
 → 200 [{
   "id": 42,
+  "queue_order": 57,            // 旧任务为 0 时按 ID 升序
+  "updated_micros": 1800000000000000, // 更新时间，Unix 微秒
   "link": "https://t.me/…",
   "account_id": 1,
   "chat_id": 3713824040,

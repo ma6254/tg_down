@@ -124,7 +124,7 @@ func TestNewPlanConflict(t *testing.T) {
 	}
 }
 
-// TestNewPlanResume 已有 .part 时按 PartSize 对齐续传。
+// TestNewPlanResume 旧版 .part 可能包含空洞，不能凭长度续传。
 func TestNewPlanResume(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "某群")
@@ -132,7 +132,7 @@ func TestNewPlanResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	part := filepath.Join(dir, "video.mp4.part")
-	// 1.2 MiB → 向下对齐到 1 MiB。
+	// 模拟旧版临时文件。
 	if err := os.WriteFile(part, make([]byte, 1258291), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -141,8 +141,8 @@ func TestNewPlanResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.Offset != 1024*1024 {
-		t.Errorf("Offset = %d，期望 %d", plan.Offset, 1024*1024)
+	if plan.Offset != 0 {
+		t.Errorf("Offset = %d，期望 %d", plan.Offset, 0)
 	}
 
 	// force 时从零开始。
@@ -164,5 +164,36 @@ func TestNewPlanFlat(t *testing.T) {
 	}
 	if filepath.Dir(plan.FinalPath) != root {
 		t.Errorf("FinalPath = %q，期望直接在根目录下", plan.FinalPath)
+	}
+}
+
+func TestReservePlan(t *testing.T) {
+	root := t.TempDir()
+	reserve := func(overwrite bool) (Plan, func(), error) {
+		return ReservePlan(root, "c", "video.mp4", 10, false, false, overwrite)
+	}
+	first, release, err := reserve(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, finish, err := reserve(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	if first.FinalPath == second.FinalPath {
+		t.Fatal("duplicate destination")
+	}
+	if _, _, err := reserve(true); err == nil {
+		t.Fatal("overwrite of active file allowed")
+	}
+	release()
+	third, done, err := reserve(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if third.FinalPath != first.FinalPath {
+		t.Fatal("reservation leaked")
 	}
 }

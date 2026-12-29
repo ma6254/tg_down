@@ -71,7 +71,7 @@ func createDownloads(mgr *manager.Manager) func(context.Context, server.Download
 // listDownloads 是 Config.ListDownloads 的实现。
 func listDownloads(mgr *manager.Manager) func(context.Context, server.DownloadListQuery) ([]server.DownloadTask, error) {
 	return func(ctx context.Context, query server.DownloadListQuery) ([]server.DownloadTask, error) {
-		tasks, err := mgr.List(ctx, manager.ListQuery{Status: query.Status, Limit: query.Limit})
+		tasks, err := mgr.List(ctx, manager.ListQuery{Status: query.Status, Limit: query.Limit, Queue: query.Queue})
 		if err != nil {
 			return nil, mapDownloadError(err)
 		}
