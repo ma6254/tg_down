@@ -7,10 +7,18 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strings"
 	"time"
 )
+
+// authCookieName 是前端镜像 Bearer token 用的 Cookie 名。
+//
+// 浏览器加载 <img>/<video> 或直接打开已下载文件时无法附带 Authorization 头，
+// 所以前端把 token 同步到这个同源 Cookie；中间件只在读取媒体类 GET/HEAD 时
+// 接受它，其余 /api/* 仍然只认 Bearer 头。
+const authCookieName = "tg_down_auth"
 
 // statusRecorder 包装 ResponseWriter 以记录状态码。
 type statusRecorder struct {
@@ -92,23 +100,78 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // bearerAuth 对 /api/* 校验 Bearer token；静态资源不需要鉴权。
 // token 为空表示只监听回环地址，直接放行。
+//
+// 图片、音频、视频等子资源由浏览器直接请求，无法携带 Authorization 头。
+// 因此媒体类 GET/HEAD 请求额外接受与 token 同步的同源 Cookie，见 authCookieName。
 func bearerAuth(token string, next http.Handler) http.Handler {
 	if token == "" {
 		return next
 	}
 	want := []byte("Bearer " + token)
+	wantToken := []byte(token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 静态资源与接口文档不需要 token；文档里可以点 Authorize 再调受保护接口。
 		if !strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api/openapi.json" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		got := []byte(strings.TrimSpace(r.Header.Get("Authorization")))
-		if subtle.ConstantTimeCompare(got, want) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="tg_down"`)
-			writeError(w, http.StatusUnauthorized, "unauthorized", "缺少或错误的 Bearer token")
+		if requestAuthorized(r, want, wantToken) {
+			next.ServeHTTP(w, r)
 			return
 		}
-		next.ServeHTTP(w, r)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="tg_down"`)
+		writeError(w, http.StatusUnauthorized, "unauthorized", "缺少或错误的 Bearer token")
 	})
+}
+
+// requestAuthorized 判断请求是否通过鉴权：优先看 Bearer 头，
+// 媒体子资源在没有 Authorization 头时再退回 Cookie。
+func requestAuthorized(r *http.Request, wantHeader, wantToken []byte) bool {
+	got := []byte(strings.TrimSpace(r.Header.Get("Authorization")))
+	if len(got) > 0 {
+		return subtle.ConstantTimeCompare(got, wantHeader) == 1
+	}
+	if !isAssetRequest(r) {
+		return false
+	}
+	cookie, err := r.Cookie(authCookieName)
+	if err != nil {
+		return false
+	}
+	// 前端用 encodeURIComponent 写入，这里按路径转义还原（不会把 + 变成空格）。
+	decoded, err := url.PathUnescape(cookie.Value)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(decoded), wantToken) == 1
+}
+
+// isAssetRequest 判断是不是需要浏览器直接加载的媒体子资源请求。
+// 只有这些 GET/HEAD 请求接受 Cookie 鉴权，状态变更接口一律仍要 Bearer 头。
+func isAssetRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	path := r.URL.Path
+	switch {
+	case strings.HasPrefix(path, "/api/v1/media/thumbnail/"):
+		return singlePathSegment(strings.TrimPrefix(path, "/api/v1/media/thumbnail/"))
+	case strings.HasPrefix(path, "/api/v1/accounts/"):
+		parts := strings.Split(strings.TrimPrefix(path, "/api/v1/accounts/"), "/")
+		return len(parts) == 2 && parts[0] != "" && parts[1] == "avatar"
+	case strings.HasPrefix(path, "/api/v1/downloads/"):
+		parts := strings.Split(strings.TrimPrefix(path, "/api/v1/downloads/"), "/")
+		switch len(parts) {
+		case 2:
+			return parts[0] != "" && (parts[1] == "thumbnail" || parts[1] == "file")
+		case 3:
+			return parts[0] == "history" && parts[1] != "" && parts[2] == "cover"
+		}
+	}
+	return false
+}
+
+// singlePathSegment 判断路径是否正好只剩一段（避免把 /thumbnail/x 也当媒体地址）。
+func singlePathSegment(rest string) bool {
+	return rest != "" && !strings.Contains(rest, "/")
 }

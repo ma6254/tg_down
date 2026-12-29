@@ -56,6 +56,10 @@
 - 默认只监听 `127.0.0.1`，此时不需要 token。
 - 对外暴露（非回环地址）时，除静态资源、`/swagger/*` 与 `/api/openapi.json` 外，
   所有 `/api/*`（**包括 health**）都要求 `Authorization: Bearer <token>`。
+- 图片、音视频封面、已下载文件等子资源由浏览器直接加载，无法携带 Authorization 头；
+  前端把 token 同步到同源 Cookie `tg_down_auth`，中间件仅对以下 GET/HEAD 请求接受它：
+  `/media/thumbnail/{token}`、`/accounts/{id}/avatar`、`/downloads/{id}/thumbnail`、
+  `/downloads/{id}/file`、`/downloads/history/{id}/cover`。其余接口与所有写操作仍然只认 Bearer 头。
 - 单用户模型，没有用户注册与登录会话；token 即身份。
 - `/rss/*`（规划中）不走 Bearer 中间件，靠 feed token 鉴权。
 
@@ -427,6 +431,7 @@ GET /api/v1/media/thumbnail/{token}
 媒体缩略图字节写盘到 `<数据目录>/thumbnail/`（按媒体身份分片）；
 群聊/频道/发送者头像写盘到 `<数据目录>/avatar/peer-<kind>-<id>-<photoID>.jpg`。
 token 过期后重新预览仍可直接命中；token 失效返回 404，下载失败返回 502；前端应退回类型图标。
+token 模式下该地址供 `<img>` 直接加载，鉴权走同源 Cookie `tg_down_auth`（见「鉴权」），无需把 token 拼进 URL。
 
 ### 1.5 下载任务
 
@@ -561,7 +566,8 @@ Range: bytes=0-1048575     # 可选；视频/音频拖动进度条
   浏览器可直接把它当作 `<video>` / `<img>` 地址或在新标签页打开。
 - 文件路径取自任务的 `save_path`，服务端会解析符号链接并校验真实路径位于下载根目录内；
   不接受客户端传路径。
-- 与其它 `/api/*` 一样，token 模式下需要在请求头带 Bearer；默认本地免鉴权模式可直接打开。
+- token 模式下，浏览器直接打开该地址时用同源 Cookie `tg_down_auth` 鉴权（前端登录后自动同步）；
+  用 `fetch` 等方式调用时也可以带 `Authorization: Bearer <token>`。默认本地免鉴权模式可直接打开。
 
 #### 1.5.6 合计速度
 
