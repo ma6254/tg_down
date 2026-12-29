@@ -77,9 +77,10 @@ func NewDownloadSpeedHistory(history manager.SpeedHistory) DownloadSpeedHistory 
 // NewDownloadCreateResponse 把创建结果转换成接口结构。
 func NewDownloadCreateResponse(result manager.CreateResult) DownloadCreateResponse {
 	resp := DownloadCreateResponse{
-		Created:   result.Created,
-		Restarted: result.Restarted,
-		Existing:  result.Existing,
+		PendingComments: result.PendingComments,
+		Created:         result.Created,
+		Restarted:       result.Restarted,
+		Existing:        result.Existing,
 	}
 	for _, skip := range result.Skipped {
 		resp.Skipped = append(resp.Skipped, DownloadSkip{Link: skip.Link, Reason: skip.Reason})
@@ -96,6 +97,15 @@ func NewDownloadCreateResponse(result manager.CreateResult) DownloadCreateRespon
 // task.deleted 只带 ID；前端按 Type 决定如何处理 Data。
 func NewDownloadEvent(event manager.Event) DownloadEvent {
 	switch event.Type {
+	case manager.EventCommentsDone:
+		resp := NewDownloadCreateResponse(event.Comments)
+		if resp.Created == nil {
+			resp.Created = []uint{}
+		}
+		if resp.Existing == nil {
+			resp.Existing = []uint{}
+		}
+		return DownloadEvent{Type: event.Type, Data: resp}
 	case manager.EventTaskUpdate:
 		return DownloadEvent{Type: event.Type, Data: NewDownloadTask(event.Task)}
 	case manager.EventTaskProgress:

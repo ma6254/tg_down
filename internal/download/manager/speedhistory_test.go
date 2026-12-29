@@ -17,7 +17,7 @@ func TestSpeedHistoryRingOrder(t *testing.T) {
 		})
 	}
 
-	samples := history.snapshot()
+	samples, _ := history.snapshot(base, base.Add(time.Minute))
 	if len(samples) != 3 {
 		t.Fatalf("样本数 = %d，期望 3", len(samples))
 	}
@@ -26,7 +26,7 @@ func TestSpeedHistoryRingOrder(t *testing.T) {
 			t.Errorf("第 %d 个样本速度 = %d，期望 %d", i, samples[i].speed, want)
 		}
 	}
-	if empty := newSpeedHistory(1).snapshot(); len(empty) != 0 {
+	if empty, _ := newSpeedHistory(1).snapshot(base, base.Add(time.Minute)); len(empty) != 0 {
 		t.Errorf("空缓冲应返回 0 个样本，实际 %d", len(empty))
 	}
 }
@@ -197,5 +197,49 @@ func TestRecordSpeedSample(t *testing.T) {
 	}
 	if history.Points[0].Speed != 0 || history.Points[0].Running != 0 {
 		t.Errorf("空载采样 = %+v，期望 0/0", history.Points[0])
+	}
+}
+
+func TestDownloadRateSampling(t *testing.T) {
+	m := New(Config{})
+	base := time.Now().Add(-time.Minute)
+	m.recordSpeedSample(base)
+	r := &downloadRun{cancel: func() {}, done: make(chan struct{})}
+	r.setOffset(1 << 20)
+	m.runs[1] = r
+	r.observe(5 << 20)
+	m.recordSpeedSample(base.Add(time.Second))
+	if got := m.Stats(); got.TotalSpeed != 4<<20 || got.Running != 1 {
+		t.Fatalf("first: %+v", got)
+	}
+	for i := 2; i <= 7; i++ {
+		m.recordSpeedSample(base.Add(time.Duration(i) * time.Second))
+		if got := m.Stats(); got.TotalSpeed != 0 || got.Running != 1 {
+			t.Fatalf("stall: %+v", got)
+		}
+	}
+	r.observe(4 << 20)
+	r.observe(5 << 20)
+	m.finishRun(1, r)
+	m.recordSpeedSample(base.Add(8 * time.Second))
+	m.recordSpeedSample(base.Add(9 * time.Second))
+	h := m.SpeedHistory(SpeedHistoryQuery{From: base, To: base.Add(9 * time.Second), Bucket: time.Second})
+	if h.AverageSpeed != (5<<20)/8 || h.PeakSpeed != 4<<20 || len(h.Points) != 10 || h.Points[8].Speed != 1<<20 || h.Points[9].Speed != 0 {
+		t.Fatalf("active/idle: %+v", h)
+	}
+	if m.Stats().Running != 0 || m.Stats().TotalSpeed != 0 {
+		t.Fatal("finished run still live")
+	}
+}
+
+func TestSpeedWindowWrap(t *testing.T) {
+	h := newSpeedHistory(5)
+	base := time.Unix(100, 0)
+	for i := 0; i < 9; i++ {
+		h.add(speedSample{at: base.Add(time.Duration(i) * time.Second), speed: int64(i)})
+	}
+	out, oldest := h.snapshot(base.Add(4500*time.Millisecond), base.Add(7*time.Second))
+	if len(out) != 3 || out[0].speed != 5 || out[2].speed != 7 || oldest.Unix() != 104 {
+		t.Fatalf("window: %v %v", out, oldest)
 	}
 }

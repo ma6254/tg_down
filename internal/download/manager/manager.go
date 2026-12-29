@@ -25,6 +25,7 @@ import (
 
 // 下载任务队列与执行参数。
 const (
+	transitionSlots = 64
 	// downloadPoolSize 是同账号同 DC 的共享连接数，服务端比 CLI 保守一些。
 	downloadPoolSize = 4
 	// MaxWorkers 是并行文件数的上限，与 settings 校验、--max-concurrency 一致。
@@ -55,9 +56,11 @@ const (
 // 避免每个分块都写一次数据库。
 type Manager struct {
 	// 串行化同一任务的启动和控制操作，等待传输退出时不持有 m.mu。
-	transitions [64]sync.Mutex
-	rootDir     string
-	workers     int
+	transitions  [transitionSlots]sync.Mutex
+	submitMu     sync.Mutex
+	commentQueue chan commentBatch
+	rootDir      string
+	workers      int
 
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -69,6 +72,9 @@ type Manager struct {
 	mu     sync.Mutex
 	runs   map[uint]*downloadRun
 	closed bool
+	// 采样与任务退出共用 mu，避免漏掉两个采样点间完成的短任务。
+	sampledAt     time.Time
+	finishedBytes int64
 	// speedHistory 是内存里的速度采样，供历史速度接口查询。
 	speedHistory *speedHistory
 	// speedStatsResetAt 是平均/峰值统计的起点（UnixNano）；0 表示从未清空。
@@ -81,15 +87,14 @@ type downloadRun struct {
 	// done 在 worker 结束本任务时关闭，pause/delete 用它等待状态落库。
 	done chan struct{}
 
-	mu          sync.Mutex
-	paused      bool
-	deleted     bool
-	offset      int64
-	speed       int64
-	size        int64
-	lastTime    time.Time
-	lastDone    int64
-	lastPersist time.Time
+	mu           sync.Mutex
+	paused       bool
+	deleted      bool
+	offset       int64
+	speed        int64
+	size         int64
+	pendingBytes int64
+	lastPersist  time.Time
 }
 
 // New 创建下载管理器。
@@ -106,12 +111,13 @@ func New(cfg Config) *Manager {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		rootDir: cfg.RootDir,
-		workers: workers,
-		ctx:     ctx,
-		cancel:  cancel,
-		wake:    make(chan struct{}, 1),
-		runs:    make(map[uint]*downloadRun),
+		rootDir:      cfg.RootDir,
+		workers:      workers,
+		ctx:          ctx,
+		cancel:       cancel,
+		wake:         make(chan struct{}, 1),
+		commentQueue: make(chan commentBatch, 32),
+		runs:         make(map[uint]*downloadRun),
 
 		speedHistory: newSpeedHistory(speedHistoryCapacity),
 		onEvent:      cfg.OnEvent,
@@ -130,7 +136,8 @@ func (m *Manager) Start() error {
 		return err
 	}
 	// 调度器持有连接直至停止。启动即从持久化队首继续。
-	m.wg.Add(2)
+	m.wg.Add(3)
+	go m.processComments(resolveDownloadComments)
 	go m.dispatch(db)
 	go m.sampleSpeedHistory()
 	return nil
@@ -191,11 +198,6 @@ func (m *Manager) publishTaskUpdate(id uint) {
 		return
 	}
 	m.publishEvent(Event{Type: EventTaskUpdate, Task: m.snapshot(task)})
-}
-
-// publishProgress 广播一条轻量进度；前端只更新 offset/speed。
-func (m *Manager) publishProgress(id uint, offset, speed, size int64) {
-	m.publishEvent(Event{Type: EventTaskProgress, ID: id, Offset: offset, Speed: speed, Size: size})
 }
 
 // wake 只通知队列有变化，不携带任务 ID。多次通知可以合并。
@@ -325,7 +327,11 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 	resolveCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	results, err := session.ResolveLinks(resolveCtx, targets)
+	source := ""
+	if req.Single {
+		source = req.PreviewLink
+	}
+	results, err := resolveForQueue(resolveCtx, db, accountID, targets, source, session.ResolveLinks)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return resp, err
@@ -333,58 +339,38 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 		return resp, fmt.Errorf("%w: %v", ErrPreviewFailed, err)
 	}
 
+	batch := newSubmission(m, session, accountID, overwrite, req.AllowOverLimit, &resp)
+	comments := commentBatch{account: accountID, session: session, overwrite: overwrite, allow: req.AllowOverLimit}
 	for _, result := range results {
 		raw := result.Target.Raw
 		if result.Err != nil {
 			resp.Failed = append(resp.Failed, Failure{Link: raw, Error: result.Err.Error()})
 			continue
 		}
-
-		// 相册链接会展开成多条任务：每张图/视频各有一条消息。
-		// Single 时只取链接指向的那条消息，不做相册展开。
-		medias := selectMedias(&result, req.Single)
-		for _, media := range medias {
-			m.enqueueMedia(db, session, accountID, result.Chat, media, raw, result.MessageID, overwrite, req.AllowOverLimit, &resp)
+		media := selectMedias(&result, req.Single)
+		for _, file := range media {
+			batch.add(result.Chat, file, raw, result.MessageID)
 		}
-
-		// 「下载评论区」是全局开关：只对普通频道帖子生效；
-		// 单条媒体下载（single）和 ?comment= 评论链接不展开评论区。
-		commentMediaCount := 0
-		if downloadComments && !req.Single && !result.Target.IsComment() &&
-			result.CommentSection != nil && result.CommentSection.Available {
-			comments, err := resolveDownloadComments(ctx, session, result.Target)
-			if err != nil {
-				resp.Failed = append(resp.Failed, Failure{
-					Link:  raw,
-					Error: "读取评论区失败: " + err.Error(),
-				})
-			} else if comments != nil && comments.Available {
-				chat := result.Chat
-				if comments.Chat != nil {
-					chat = *comments.Chat
-				}
-				commentMedias, truncated := collectCommentMedias(comments.Comments, maxCommentMedia)
-				commentMediaCount = len(commentMedias)
-				for _, media := range commentMedias {
-					m.enqueueMedia(db, session, accountID, chat, media, "", 0, overwrite, req.AllowOverLimit, &resp)
-				}
-				if truncated {
-					resp.Skipped = append(resp.Skipped, Skip{
-						Link:   raw,
-						Reason: fmt.Sprintf("评论区媒体超过 %d 个，已截断", maxCommentMedia),
-					})
-				}
-				if comments.NextOffsetID != 0 {
-					resp.Skipped = append(resp.Skipped, Skip{
-						Link:   raw,
-						Reason: fmt.Sprintf("评论区超过 %d 页，仅处理前面的评论", maxCommentPages),
-					})
-				}
+		if downloadComments && !req.Single && !result.Target.IsComment() && result.CommentSection != nil && result.CommentSection.Available {
+			post := commentPost{target: result.Target, chat: result.Chat}
+			if req.BackgroundComments {
+				comments.posts = append(comments.posts, post)
+			} else {
+				batch.addComments(ctx, post, resolveDownloadComments)
 			}
-		}
-
-		if len(medias) == 0 && commentMediaCount == 0 {
+		} else if len(media) == 0 {
 			resp.Skipped = append(resp.Skipped, Skip{Link: raw, Reason: "该消息没有可下载的媒体"})
+		}
+	}
+	if err := batch.commit(db); err != nil {
+		return CreateResult{}, err
+	}
+	if len(comments.posts) > 0 {
+		select {
+		case m.commentQueue <- comments:
+			resp.PendingComments = len(comments.posts)
+		default:
+			resp.Failed = append(resp.Failed, Failure{Link: comments.posts[0].target.Raw, Error: "评论区后台队列已满，请稍后重试"})
 		}
 	}
 	return resp, nil
@@ -463,142 +449,6 @@ func resolveDownloadComments(
 		All:      true,
 		MaxPages: maxCommentPages,
 	}, nil)
-}
-
-// enqueueMedia 把一条媒体落库并入队，结果写入 resp。
-//
-// 普通帖子媒体与评论区媒体共用这条路径：评论区媒体传入讨论组 chat，
-// link 已由 ResolveComments 填成评论消息自己的链接。
-func (m *Manager) enqueueMedia(
-	db *database.DB,
-	session mtproto.Session,
-	accountID int64,
-	chat mtproto.Peer,
-	media *mtproto.Media,
-	fallbackLink string,
-	fallbackMessageID int,
-	overwrite bool,
-	allowOverLimit bool,
-	resp *CreateResult,
-) {
-	if media == nil {
-		return
-	}
-	link := media.Link
-	if link == "" {
-		link = fallbackLink
-	}
-	if link == "" {
-		resp.Skipped = append(resp.Skipped, Skip{Link: fallbackLink, Reason: "无法生成媒体下载链接"})
-		return
-	}
-	if !media.Downloadable && !allowOverLimit {
-		resp.Skipped = append(resp.Skipped, Skip{Link: link, Reason: "超过当前账号的单文件上限"})
-		return
-	}
-
-	messageID := media.MessageID
-	if messageID == 0 {
-		messageID = fallbackMessageID
-	}
-	thumbnailURL := ""
-	thumbKey := ""
-	if media.Thumb != nil {
-		thumbnailURL = m.mediaURL(session, *media.Thumb)
-		thumbKey = thumbcache.Key(*media.Thumb)
-	}
-	previewURL := ""
-	previewKey := ""
-	if media.Preview != nil {
-		previewURL = m.mediaURL(session, *media.Preview)
-		previewKey = thumbcache.Key(*media.Preview)
-	}
-
-	task := &database.DownloadTask{
-		Link:      link,
-		AccountID: accountID,
-		ChatID:    chat.ID,
-		ChatTitle: chat.Title,
-		MessageID: messageID,
-		FileName:  media.FileName,
-		FileSize:  media.Size,
-		Kind:      string(media.Kind),
-		MIME:      media.MIME,
-		Status:    database.DownloadStatusPending,
-		Overwrite: overwrite,
-		// 记录强制标记：任务执行前会重新解析，需要它来跳过上限校验。
-		AllowOverLimit: allowOverLimit,
-		ThumbnailURL:   thumbnailURL,
-		PreviewURL:     previewURL,
-		ThumbKey:       thumbKey,
-		PreviewKey:     previewKey,
-	}
-	created, err := db.CreateDownloadTask(task)
-	if err != nil {
-		resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
-		return
-	}
-	if created {
-		resp.Created = append(resp.Created, task.ID)
-		// 调度器可能正在处理上一批任务。避免在 running 之后补发旧的 pending。
-		unlock := m.lockTransition(task.ID)
-		if row, err := db.GetDownloadTask(task.ID); err == nil && row.Status == database.DownloadStatusPending {
-			m.publishEvent(Event{Type: EventTaskUpdate, Task: m.snapshot(row)})
-		}
-		unlock()
-		m.notifyQueue()
-		return
-	}
-
-	// 已存在的任务如果本次被要求强制下载，补上标记，后续执行/重试才能跳过上限。
-	if allowOverLimit {
-		if err := db.UpdateDownloadTask(task.ID, map[string]any{"allow_over_limit": true}); err != nil {
-			resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
-			return
-		}
-		task.AllowOverLimit = true
-	}
-
-	// 覆盖模式：已有任务处于可重跑状态时重置后重新入队，
-	// 否则（下载中/排队中）只复用，避免打断正在执行的任务。
-	if overwrite {
-		unlock := m.lockTransition(task.ID)
-		defer unlock()
-		current, err := db.GetDownloadTask(task.ID)
-		if err != nil {
-			resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
-			return
-		}
-		*task = current
-		switch {
-		case task.Status == database.DownloadStatusPending:
-			// 已经排队但还没开始：只更新开关，不能再 enqueue 一次。
-			if err := db.UpdateDownloadTask(task.ID, map[string]any{"overwrite": true, "save_path": "", "offset": 0}); err != nil {
-				resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
-				return
-			}
-		case canRestartTask(task.Status):
-			if err := m.waitIdle(task.ID); err != nil {
-				resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
-				return
-			}
-			if err := db.RequeueDownload(task.ID, map[string]any{
-				"offset":    0,
-				"speed":     0,
-				"error":     "",
-				"save_path": "",
-				"overwrite": true,
-			}); err != nil {
-				resp.Failed = append(resp.Failed, Failure{Link: link, Error: err.Error()})
-				return
-			}
-			resp.Restarted = append(resp.Restarted, task.ID)
-			m.publishTaskUpdate(task.ID)
-			m.notifyQueue()
-			return
-		}
-	}
-	resp.Existing = append(resp.Existing, task.ID)
 }
 
 // taskThumbnailSlots 限制同时抓取缩略图的数量：列表首屏可能一次可见多行，
@@ -1089,6 +939,9 @@ func (m *Manager) downloadLimits(db *database.DB) (workers, threads int) {
 
 // startNext 持锁复核队首，避免读取后发生暂停、删除或重新入队。
 func (m *Manager) startNext(db *database.DB, head database.DownloadTask, threads int) error {
+	// 不让调度器在批次提交和发布 pending 事件之间抢先启动。
+	m.submitMu.Lock()
+	defer m.submitMu.Unlock()
 	id := head.ID
 	unlock := m.lockTransition(id)
 	defer unlock()
@@ -1102,7 +955,6 @@ func (m *Manager) startNext(db *database.DB, head database.DownloadTask, threads
 		cancel:      cancel,
 		done:        make(chan struct{}),
 		size:        task.FileSize,
-		lastTime:    now,
 		lastPersist: now,
 	}
 
@@ -1136,6 +988,10 @@ func (m *Manager) startNext(db *database.DB, head database.DownloadTask, threads
 func (m *Manager) finishRun(id uint, run *downloadRun) {
 	run.cancel()
 	m.mu.Lock()
+	run.mu.Lock()
+	m.finishedBytes += run.pendingBytes
+	run.pendingBytes = 0
+	run.mu.Unlock()
 	delete(m.runs, id)
 	m.mu.Unlock()
 	close(run.done)
@@ -1195,6 +1051,23 @@ func (m *Manager) execute(runCtx context.Context, run *downloadRun, task databas
 		return
 	}
 
+	// 排队时用的是预览快照。执行前核对消息身份，用最新元数据下载。
+	if (task.ChatID != 0 && result.Chat.ID != task.ChatID) || (task.MessageID > 0 && media.MessageID != task.MessageID) {
+		fail("消息与预览不一致，请重新解析后下载")
+		return
+	}
+	if media.Size != task.FileSize || media.FileName != task.FileName || media.MIME != task.MIME || string(media.Kind) != task.Kind {
+		if err := m.updateTask(id, map[string]any{"file_size": media.Size, "file_name": media.FileName, "mime": media.MIME, "kind": string(media.Kind)}); err != nil {
+			fail(err.Error())
+			return
+		}
+		task.FileSize = media.Size
+		task.FileName = media.FileName
+		run.mu.Lock()
+		run.size = media.Size
+		run.mu.Unlock()
+	}
+
 	runner := runner.Runner{
 		Session: session,
 		RootDir: m.rootDir,
@@ -1221,7 +1094,6 @@ func (m *Manager) execute(runCtx context.Context, run *downloadRun, task databas
 						"offset": offset,
 						"speed":  speed,
 					})
-					m.publishProgress(id, offset, speed, run.sizeValue())
 				}
 			},
 		},
@@ -1384,21 +1256,16 @@ func (r *downloadRun) isDeleted() bool {
 func (r *downloadRun) setOffset(offset int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// 已有的续传前缀不计入本次流量。
 	r.offset = offset
-	r.lastDone = offset
 }
 
 func (r *downloadRun) observe(done int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now()
-	if elapsed := now.Sub(r.lastTime); elapsed >= 500*time.Millisecond {
-		delta := done - r.lastDone
-		if delta >= 0 {
-			r.speed = int64(float64(delta) / elapsed.Seconds())
-		}
-		r.lastDone = done
-		r.lastTime = now
+	// 失败回退到检查点时只重置基线，重新收到的字节照常计入。
+	if done > r.offset {
+		r.pendingBytes += done - r.offset
 	}
 	r.offset = done
 }
@@ -1424,12 +1291,6 @@ func (r *downloadRun) currentSpeed() (speed int64, counted bool) {
 func (r *downloadRun) offsetValue() int64 {
 	offset, _ := r.progress()
 	return offset
-}
-
-func (r *downloadRun) sizeValue() int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.size
 }
 
 // shouldPersist 控制进度落库频率；调用 observe 之后使用。

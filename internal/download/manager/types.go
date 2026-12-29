@@ -18,6 +18,7 @@ const (
 	EventTaskUpdate   = "task.update"
 	EventTaskProgress = "task.progress"
 	EventTaskDeleted  = "task.deleted"
+	EventCommentsDone = "comments.done"
 )
 
 // 任务相关的哨兵错误，cmd 层据此映射成 CLI 文案或 HTTP 状态码。
@@ -76,8 +77,10 @@ type Stats struct {
 
 // CreateRequest 是创建任务请求。
 type CreateRequest struct {
-	Links     []string
-	Overwrite bool
+	PreviewLink        string
+	BackgroundComments bool
+	Links              []string
+	Overwrite          bool
 	// Single 为 true 时只下载链接直接指向的那条消息，不展开相册；
 	// 为 false（默认）时相册链接会展开成整组任务，与 CLI 行为一致。
 	Single bool
@@ -100,7 +103,8 @@ type Failure struct {
 
 // CreateResult 是一次创建任务的结果。
 type CreateResult struct {
-	Created []uint // 新建并已入队的任务
+	PendingComments int
+	Created         []uint // 新建并已入队的任务
 	// Restarted 是覆盖模式下被重置并重新入队的已有任务。
 	Restarted []uint
 	Existing  []uint // 之前已存在、本次未重跑的任务
@@ -117,7 +121,8 @@ type ListQuery struct {
 
 // Event 是一条任务事件；Type 决定其余字段的含义。
 type Event struct {
-	Type string
+	Comments CreateResult
+	Type     string
 	// Task 只在 task.update 时有效。
 	Task Task
 	// ID 是任务 ID（task.progress / task.deleted）。

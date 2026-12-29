@@ -56,7 +56,8 @@ func mapDownloadError(err error) error {
 func createDownloads(mgr *manager.Manager) func(context.Context, server.DownloadCreateRequest) (server.DownloadCreateResponse, error) {
 	return func(ctx context.Context, req server.DownloadCreateRequest) (server.DownloadCreateResponse, error) {
 		result, err := mgr.Create(ctx, manager.CreateRequest{
-			Links:          req.Links,
+			Links:       req.Links,
+			PreviewLink: req.PreviewLink, BackgroundComments: req.BackgroundComments,
 			Overwrite:      req.Overwrite,
 			Single:         req.Single,
 			AllowOverLimit: req.AllowOverLimit,

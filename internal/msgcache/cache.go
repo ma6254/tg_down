@@ -49,8 +49,9 @@ type snapshot struct {
 
 // Entry 是一条缓存命中。
 type Entry struct {
-	Result mtproto.LinkResult
-	Status string
+	AccountID int64 // 写入快照的账号，用于下载前复核
+	Result    mtproto.LinkResult
+	Status    string
 	// Fresh 表示还没过期；false 时调用方应当重取，重取失败才降级使用。
 	Fresh bool
 	// FetchedAt 是这份快照从 Telegram 取到的时间，用于向用户说明「缓存于何时」。
@@ -101,6 +102,7 @@ func (c *Cache) Lookup(chatID, accountID int64, ids []int) (map[int]Entry, error
 		}
 		result.MessageID = id
 		out[id] = Entry{
+			AccountID: row.StatusAccount,
 			Result:    result,
 			Status:    row.Status,
 			Fresh:     now.Before(row.ExpiresAt),

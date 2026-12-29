@@ -64,7 +64,7 @@ type SpeedHistory struct {
 	SampleInterval time.Duration
 	// StatsSince 是平均/峰值统计的起点：上次清空时间或请求窗口起点。
 	StatsSince time.Time
-	// AverageSpeed 是查询范围内全部原始样本的平均值，含空闲时的 0 值。
+	// AverageSpeed 是运行期间的平均值，包含运行中没有收到数据的秒数。
 	AverageSpeed int64
 	// PeakSpeed 是查询范围内单个原始样本的最大值。
 	PeakSpeed int64
@@ -105,22 +105,25 @@ func (h *speedHistory) add(sample speedSample) {
 	}
 }
 
-// snapshot 按时间顺序返回样本副本。
-func (h *speedHistory) snapshot() []speedSample {
+// snapshot 按时间二分定位闭区间，只复制查询需要的样本。
+func (h *speedHistory) snapshot(from, to time.Time) ([]speedSample, time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.size == 0 {
-		return nil
+		return nil, time.Time{}
 	}
-	out := make([]speedSample, 0, h.size)
-	start := h.next - h.size
-	if start < 0 {
-		start += len(h.samples)
+	start := (h.next - h.size + len(h.samples)) % len(h.samples)
+	at := func(i int) speedSample { return h.samples[(start+i)%len(h.samples)] }
+	first := sort.Search(h.size, func(i int) bool { return !at(i).at.Before(from) })
+	end := sort.Search(h.size, func(i int) bool { return at(i).at.After(to) })
+	if first >= end {
+		return nil, at(0).at
 	}
-	for i := 0; i < h.size; i++ {
-		out = append(out, h.samples[(start+i)%len(h.samples)])
+	out := make([]speedSample, end-first)
+	for i := range out {
+		out[i] = at(first + i)
 	}
-	return out
+	return out, at(0).at
 }
 
 // sampleSpeedHistory 周期记录合计速度，直到服务停止。
@@ -136,20 +139,47 @@ func (m *Manager) sampleSpeedHistory() {
 		select {
 		case <-m.ctx.Done():
 			return
-		case at := <-ticker.C:
-			m.recordSpeedSample(at)
+		case <-ticker.C:
+			m.recordSpeedSample(time.Now())
 		}
 	}
 }
 
-// recordSpeedSample 读取一次实时总览并写入环形缓冲。
+// 每秒消费新增字节数。没有进度回调时也采样，停顿不会沿用上一秒速度。
 func (m *Manager) recordSpeedSample(at time.Time) {
-	stats := m.Stats()
-	m.speedHistory.add(speedSample{
-		at:      at,
-		speed:   stats.TotalSpeed,
-		running: stats.Running,
-	})
+	m.mu.Lock()
+	elapsed := at.Sub(m.sampledAt)
+	if m.sampledAt.IsZero() || elapsed <= 0 {
+		elapsed = speedSampleInterval
+	}
+	m.sampledAt = at
+	rate := func(n int64) int64 { return int64(float64(n) / elapsed.Seconds()) }
+	sample := speedSample{at: at, speed: rate(m.finishedBytes)}
+	m.finishedBytes = 0
+	var events []Event
+	for id, r := range m.runs {
+		r.mu.Lock()
+		old := r.speed
+		r.speed = rate(r.pendingBytes)
+		r.pendingBytes = 0
+		sample.speed += r.speed
+		if !r.paused && !r.deleted {
+			sample.running++
+			if r.speed != old || r.speed > 0 {
+				events = append(events, Event{Type: EventTaskProgress, ID: id, Offset: r.offset, Speed: r.speed, Size: r.size})
+			}
+		}
+		r.mu.Unlock()
+	}
+	m.mu.Unlock()
+	// 最后一个任务在本秒内完成时，尾块仍属于活动时段。
+	if sample.running == 0 && sample.speed > 0 {
+		sample.running = 1
+	}
+	m.speedHistory.add(sample)
+	for _, event := range events {
+		m.publishEvent(event)
+	}
 }
 
 // ResetSpeedStats 清空平均/峰值统计的起点；速度曲线样本保留。
@@ -191,17 +221,11 @@ func (m *Manager) SpeedHistory(query SpeedHistoryQuery) SpeedHistory {
 		return result
 	}
 
-	samples := m.speedHistory.snapshot()
+	samples, oldest := m.speedHistory.snapshot(from, to)
 	if len(samples) == 0 {
 		return result
 	}
-	// 查询范围完全落在样本之外。
-	if samples[len(samples)-1].at.Before(from) || samples[0].at.After(to) {
-		return result
-	}
-	if from.Before(samples[0].at) {
-		from = samples[0].at
-	}
+	from = laterTime(from, oldest)
 	result.From = from
 	summaryFrom := laterTime(from, resetAt)
 	result.StatsSince = summaryFrom
@@ -251,7 +275,7 @@ func (m *Manager) SpeedHistory(query SpeedHistoryQuery) SpeedHistory {
 		}
 
 		// 平均/峰值只统计上次清空之后（或窗口起点之后）的样本。
-		if sample.at.Before(summaryFrom) {
+		if sample.at.Before(summaryFrom) || sample.running == 0 {
 			continue
 		}
 		total += sample.speed

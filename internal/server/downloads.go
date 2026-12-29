@@ -124,7 +124,9 @@ const (
 
 // DownloadCreateRequest 是 POST /downloads 的请求体。
 type DownloadCreateRequest struct {
-	Links []string `json:"links"`
+	PreviewLink        string   `json:"preview_link,omitempty"`
+	BackgroundComments bool     `json:"background_comments,omitempty"`
+	Links              []string `json:"links"`
 	// Overwrite 为 true 时，完成后覆盖同名文件，并丢弃已有 .part 从零下载；
 	// 默认 false 时遇到同名文件会加 " (1)" 后缀。
 	Overwrite bool `json:"overwrite,omitempty"`
@@ -150,7 +152,8 @@ type DownloadFailure struct {
 
 // DownloadCreateResponse 是创建任务的结果。
 type DownloadCreateResponse struct {
-	Created []uint `json:"created"` // 新建并已入队的任务
+	PendingComments int    `json:"pending_comments,omitempty"`
+	Created         []uint `json:"created"` // 新建并已入队的任务
 	// Restarted 是覆盖模式下被重置并重新入队的已有任务。
 	Restarted []uint            `json:"restarted,omitempty"`
 	Existing  []uint            `json:"existing"`          // 之前已存在的任务
@@ -280,6 +283,15 @@ func (s *Server) handleDownloadSpeedHistory(w http.ResponseWriter, r *http.Reque
 	to := now
 	query := r.URL.Query()
 	fromSet, toSet := false, false
+	// 实时曲线使用服务端时钟，保留当前秒内已完成的采样。
+	if raw := query.Get("window"); raw != "" {
+		seconds, err := strconv.Atoi(raw)
+		if err != nil || seconds < 1 || seconds > int(maxDownloadSpeedHistoryRange/time.Second) || query.Has("from") || query.Has("to") {
+			writeError(w, http.StatusBadRequest, "bad_request", "window 必须为 1-86400 秒，且不能与 from/to 同用")
+			return
+		}
+		from = now.Add(-time.Duration(seconds) * time.Second)
+	}
 
 	if raw := strings.TrimSpace(query.Get("from")); raw != "" {
 		value, err := strconv.ParseInt(raw, 10, 64)

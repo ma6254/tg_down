@@ -51,17 +51,16 @@ type PeerEntry struct {
 // 免得为了读 Premium 状态再连一次 Telegram。
 func (c *Cache) LoadPeers(accountID int64, targets []link.Target) (map[int]mtproto.Peer, int64, error) {
 	keys := make([]string, 0, len(targets))
-	index := make(map[string]int, len(targets))
+	index := make(map[string][]int, len(targets))
 	for i, target := range targets {
 		key, ok := PeerKey(target)
 		if !ok {
 			continue
 		}
-		if _, seen := index[key]; seen {
-			continue
+		if len(index[key]) == 0 {
+			keys = append(keys, key)
 		}
-		index[key] = i
-		keys = append(keys, key)
+		index[key] = append(index[key], i)
 	}
 
 	rows, err := c.peers.LoadPeers(accountID, keys)
@@ -76,11 +75,9 @@ func (c *Cache) LoadPeers(accountID int64, targets []link.Target) (map[int]mtpro
 		if now.After(row.ExpiresAt) {
 			continue
 		}
-		i, ok := index[key]
-		if !ok {
-			continue
+		for _, i := range index[key] {
+			out[i] = peerFromRow(row)
 		}
-		out[i] = peerFromRow(row)
 		if row.MaxSize > maxSize {
 			maxSize = row.MaxSize
 		}

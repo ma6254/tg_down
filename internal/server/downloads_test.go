@@ -244,6 +244,18 @@ func TestDownloadSpeedHistoryDefaults(t *testing.T) {
 	if span := got.To.Sub(got.From); span < 29*time.Minute || span > 31*time.Minute {
 		t.Errorf("默认窗口 = %v，期望约 30 分钟", span)
 	}
+	before := time.Now()
+	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/downloads/stats/history?window=300&bucket=1", "", nil)
+	if rec.Code != 200 || got.To.Before(before) || got.To.Sub(got.From) != 5*time.Minute {
+		t.Fatalf("relative window: %+v", got)
+	}
+	for _, args := range []string{"window=0", "window=300&to=100", "window=86401"} {
+		rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/downloads/stats/history?"+args, "", nil)
+		if rec.Code != 400 {
+			t.Fatalf("accepted %s", args)
+		}
+	}
+
 }
 
 // TestDownloadSpeedStatsReset 覆盖清空平均/峰值接口。

@@ -32,13 +32,21 @@ func TestEnqueueMediaAllowOverLimit(t *testing.T) {
 	}
 
 	var skipped CreateResult
-	m.enqueueMedia(db, mtproto.Session{}, 1, mtproto.Peer{}, media, "", 0, false, false, &skipped)
+	skippedBatch := newSubmission(m, mtproto.Session{}, 1, false, false, &skipped)
+	skippedBatch.add(mtproto.Peer{}, media, "", 0)
+	if err := skippedBatch.commit(db); err != nil {
+		t.Fatal(err)
+	}
 	if len(skipped.Created) != 0 || len(skipped.Skipped) != 1 {
 		t.Fatalf("未强制时结果 = %+v，期望 skipped 1 条", skipped)
 	}
 
 	var forced CreateResult
-	m.enqueueMedia(db, mtproto.Session{}, 1, mtproto.Peer{}, media, "", 0, false, true, &forced)
+	forcedBatch := newSubmission(m, mtproto.Session{}, 1, false, true, &forced)
+	forcedBatch.add(mtproto.Peer{}, media, "", 0)
+	if err := forcedBatch.commit(db); err != nil {
+		t.Fatal(err)
+	}
 	if len(forced.Created) != 1 {
 		t.Fatalf("强制时结果 = %+v，期望创建 1 个任务", forced)
 	}

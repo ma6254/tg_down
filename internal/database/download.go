@@ -87,33 +87,40 @@ func (d *DB) hasColumn(table, column string) bool {
 	return err == nil && count > 0
 }
 
+// WithDownloadBatch 让一批任务共用一个事务，提交成功后再唤醒队列。
+func (d *DB) WithDownloadBatch(fn func(*DB) error) error {
+	return d.Transaction(func(tx *gorm.DB) error { return fn(&DB{DB: tx, driver: d.driver}) })
+}
+
 // CreateDownloadTask 插入任务；Link 已存在时返回已有任务且 created=false。
-func (d *DB) CreateDownloadTask(task *DownloadTask) (created bool, err error) {
-	// INSERT 先取得 SQLite 写锁，分配序号与创建任务在同一事务提交。
-	err = d.Transaction(func(tx *gorm.DB) error {
-		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(task)
-		if result.Error != nil || result.RowsAffected == 0 {
-			return result.Error
-		}
-		created = true
-		if err := tx.Raw("SELECT COALESCE(MAX(queue_order),0)+1 FROM download_tasks").Scan(&task.QueueOrder).Error; err != nil {
-			return err
-		}
-		return tx.Model(task).UpdateColumn("queue_order", task.QueueOrder).Error
+func (d *DB) CreateDownloadTask(task *DownloadTask) (bool, error) {
+	var created bool
+	err := d.WithDownloadBatch(func(tx *DB) error {
+		var err error
+		created, err = tx.InsertDownloadTask(task)
+		return err
 	})
-	if err != nil {
+	return created && err == nil, err
+}
+
+// InsertDownloadTask 只在 WithDownloadBatch 中调用。先写入再分配队尾序号，避免并发分配冲突。
+func (d *DB) InsertDownloadTask(task *DownloadTask) (bool, error) {
+	result := d.Clauses(clause.OnConflict{DoNothing: true}).Create(task)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		var existing DownloadTask
+		if err := d.Where("link = ?", task.Link).First(&existing).Error; err != nil {
+			return false, err
+		}
+		*task = existing
+		return false, nil
+	}
+	if err := d.Raw("SELECT COALESCE(MAX(queue_order),0)+1 FROM download_tasks").Scan(&task.QueueOrder).Error; err != nil {
 		return false, err
 	}
-	if created {
-		return true, nil
-	}
-	// 冲突时把已有记录的 ID 回填给调用方，便于前端直接跳转。
-	var existing DownloadTask
-	if err := d.Where("link = ?", task.Link).First(&existing).Error; err != nil {
-		return false, err
-	}
-	*task = existing
-	return false, nil
+	return true, d.Model(task).UpdateColumn("queue_order", task.QueueOrder).Error
 }
 
 // GetDownloadTask 按 ID 读取任务。
